@@ -211,7 +211,9 @@ def _freekv_attn_forward(
                             to_corr = None
                         
                     torch.cuda.nvtx.range_push("Fwd")
-                    attn_output = state.decode_sdpa(cur_id, query_states, attn_page_ids)
+                    attn_output = state.decode_active_pages(
+                        cur_id, query_states, attn_page_ids, key_states, value_states
+                    )
                     torch.cuda.nvtx.range_pop()
                     recall_evt1, recall_evt2 = state.spec_ret_recall_events[cur_id]
                     state.spec_ret_recall_status[cur_id] = (recall_evt1, recall_evt2)
@@ -229,10 +231,14 @@ def _freekv_attn_forward(
                         state.last_step_q[cur_id] = query_states
                 else:
                     state.estimate_select_recall(cur_id, query_states)
-                    attn_output = state.decode_sdpa(cur_id, query_states, attn_page_ids)
+                    attn_output = state.decode_active_pages(
+                        cur_id, query_states, attn_page_ids, key_states, value_states
+                    )
             else:
                 # not reach the budget
-                attn_output = state.decode_sdpa(cur_id, query_states, attn_page_ids)
+                attn_output = state.decode_active_pages(
+                    cur_id, query_states, attn_page_ids, key_states, value_states
+                )
 
         attn_output = attn_output.reshape(bsz, q_len, self.hidden_size)
 

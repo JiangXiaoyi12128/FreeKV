@@ -36,4 +36,9 @@ PYBIND11_MODULE(freekv_cpp, m) {
 	m.def("alloc_managed_bool", &alloc_managed_bool);
 	m.def("alloc_managed_bool_scalar", &alloc_managed_bool_scalar);
 	m.def("get_corr_managed_cuda", &get_corr_managed_cuda);
+	m.def("paged_qk_cosine_similarity", &paged_qk_cosine_similarity);
+	m.def("paged_qk_score_refresh", &paged_qk_score_refresh);
+	m.def("paged_qk_score_refresh_selective", &paged_qk_score_refresh_selective);
+	m.def("paged_qk_score_reuse", &paged_qk_score_reuse);
+	m.def("paged_qk_score_cache_decode", &paged_qk_score_cache_decode);
 }

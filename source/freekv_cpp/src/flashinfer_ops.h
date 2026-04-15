@@ -284,3 +284,47 @@ bool get_corr_managed_cuda(
     float corr,
     torch::Tensor to_corr_managed
 );
+
+torch::Tensor paged_qk_cosine_similarity(
+    const torch::Tensor &query_states,
+    const torch::Tensor &last_query_states,
+    int64_t n_kv_heads
+);
+
+torch::Tensor paged_qk_score_refresh(
+    const torch::Tensor &query_states,
+    const torch::Tensor &paged_kv_data,
+    const torch::Tensor &paged_kv_indices,
+    const torch::Tensor &paged_kv_indptr,
+    const torch::Tensor &paged_kv_last_page_len,
+    unsigned int layout,
+    double sm_scale
+);
+
+torch::Tensor paged_qk_score_refresh_selective(
+    const torch::Tensor &query_states,
+    const torch::Tensor &score_cache,
+    const torch::Tensor &paged_kv_data,
+    const torch::Tensor &paged_kv_indices,
+    const torch::Tensor &paged_kv_indptr,
+    const torch::Tensor &paged_kv_last_page_len,
+    const torch::Tensor &reuse_mask,
+    unsigned int layout,
+    double sm_scale
+);
+
+torch::Tensor paged_qk_score_reuse(
+    const torch::Tensor &query_states,
+    const torch::Tensor &score_cache,
+    const torch::Tensor &refreshed_score_cache,
+    const torch::Tensor &reuse_mask
+);
+
+torch::Tensor paged_qk_score_cache_decode(
+    const torch::Tensor &score_cache,
+    const torch::Tensor &paged_kv_data,
+    const torch::Tensor &paged_kv_indices,
+    const torch::Tensor &paged_kv_last_page_len,
+    unsigned int layout,
+    int64_t group_size
+);

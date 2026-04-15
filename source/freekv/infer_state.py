@@ -9,6 +9,18 @@ from .kv_cache import KvPool, KvCache
 from . import kernels
 from . import utils
 import atexit
+try:
+    from score_cache_attn import unified_forward as score_cache_unified_forward
+except ImportError:
+    try:
+        import score_cache_attn_qk_cpp as _score_cache_ext
+        score_cache_unified_forward = _score_cache_ext.unified_forward
+    except ImportError:
+        try:
+            import score_cache_attn_qk_cuda as _score_cache_ext
+            score_cache_unified_forward = _score_cache_ext.unified_forward
+        except ImportError:
+            score_cache_unified_forward = None
 
 Digest = Tuple[Tensor, Tensor]
 
@@ -43,6 +55,9 @@ class InferState:
         corr=None,
         corr_impl=None,
         corr_max_batch=16,
+        decode_backend="sdpa",
+        qk_reuse_threshold=0.995,
+        qk_reuse_warmup=1,
         **kwargs,
     ) -> None:
         self.n_layers = n_layers
@@ -190,6 +205,9 @@ class InferState:
                                 for _ in range(n_recall_stream)]
 
         self.spec_ret = spec_ret
+        self.decode_backend = decode_backend
+        self.qk_reuse_threshold = qk_reuse_threshold
+        self.qk_reuse_warmup = qk_reuse_warmup
         self.corr_impl = corr_impl or os.getenv("CORR_IMPL", "managed_cuda")
         assert self.corr_impl in ("torch", "managed_cuda")
         self.corr_max_batch = corr_max_batch
@@ -225,6 +243,21 @@ class InferState:
             self.last_step_q = [None] * n_layers
         else:
             self.compute_stream = self.default_stream
+            self.last_step_q = [None] * n_layers
+
+        self.qk_reuse_last_q = [None] * n_layers
+        self.qk_reuse_page_ids = [None] * n_layers
+        self.qk_reuse_score_cache = [None] * n_layers
+        self.qk_reuse_warmup_left = [qk_reuse_warmup] * n_layers
+        self.qk_reuse_stats = {
+            "decode_calls": [0] * n_layers,
+            "reuse_hits": [0] * n_layers,
+            "refreshes": [0] * n_layers,
+        }
+        self.score_cache_prev_page_ids = [None] * n_layers
+        self.score_cache_q_prev = [None] * n_layers
+        self.score_cache_scores = [None] * n_layers
+        self.score_cache_ws_o = [None] * n_layers
 
         self.recall_stat_ms = []
         self.sel_stat_ms = []
@@ -263,6 +296,7 @@ class InferState:
         return self.kv_caches[0].batch_size
 
     def _prepare_prefill(self, bsz, q_len):
+        self.reset_qk_reuse_state()
         self._pool.clear()
         self.kv_caches = [
             KvCache(
@@ -624,6 +658,393 @@ class InferState:
             recall_stream1.cuda_stream, recall_stream2.cuda_stream,
             recall_evt1.cuda_event, recall_evt2.cuda_event
         )
+
+    def reset_qk_reuse_state(self, layer_idx: int = None):
+        if layer_idx is None:
+            target_layers = range(self.n_layers)
+        else:
+            target_layers = [layer_idx]
+
+        for idx in target_layers:
+            self.qk_reuse_last_q[idx] = None
+            self.qk_reuse_page_ids[idx] = None
+            self.qk_reuse_score_cache[idx] = None
+            self.qk_reuse_warmup_left[idx] = self.qk_reuse_warmup
+            self.score_cache_prev_page_ids[idx] = None
+            self.score_cache_q_prev[idx] = None
+            self.score_cache_scores[idx] = None
+            self.score_cache_ws_o[idx] = None
+
+    def get_qk_reuse_stats(self):
+        return self.qk_reuse_stats
+
+    def _reshape_q_for_reuse(self, q: Tensor):
+        bsz, q_len, n_heads, head_dim = q.shape
+        assert q_len == 1, "qk reuse is only supported during decode"
+        return q.view(bsz, q_len, self.n_kv_heads, -1, head_dim)
+
+    def _compute_qk_reuse_similarity(self, q: Tensor, last_q: Tensor):
+        return kernels.paged_qk_cosine_similarity(q, last_q, self.n_kv_heads)
+
+    def _qk_debug_enabled(self, layer_idx: int):
+        if os.getenv("FREEKV_QK_DEBUG_COMPARE", "0") != "1":
+            return False
+        layers = os.getenv("FREEKV_QK_DEBUG_LAYERS", "")
+        if layers:
+            target_layers = {int(layer.strip()) for layer in layers.split(",") if layer.strip()}
+            if layer_idx not in target_layers:
+                return False
+        limit = int(os.getenv("FREEKV_QK_DEBUG_LIMIT", "2"))
+        return self.qk_reuse_stats["decode_calls"][layer_idx] < limit
+
+    def _qk_debug_compare_tensor(self, layer_idx: int, name: str, got: Tensor, ref: Tensor):
+        got_f = got.float()
+        ref_f = ref.float()
+        diff = (got_f - ref_f).abs()
+        max_diff = diff.max().item()
+        mean_diff = diff.mean().item()
+        rel_diff = (diff / ref_f.abs().clamp_min(1e-6)).max().item()
+        print(
+            f"[QK_DEBUG][L{layer_idx}] {name}: "
+            f"max={max_diff:.6g}, mean={mean_diff:.6g}, relmax={rel_diff:.6g}, "
+            f"shape={tuple(got.shape)}"
+        )
+
+    def _qk_debug_report_score_topdiff(
+        self,
+        layer_idx: int,
+        name: str,
+        got: Tensor,
+        ref: Tensor,
+        page_ids: Tensor,
+        topk: int = 5,
+    ):
+        diff = (got.float() - ref.float()).abs()
+        flat = diff.reshape(-1)
+        k = min(topk, flat.numel())
+        if k == 0:
+            return
+        values, indices = torch.topk(flat, k=k)
+        bsz, n_kv_heads, active_tokens, n_rep = diff.shape
+        page_size = self.page_size
+        pages = page_ids
+        if pages.dim() == 2:
+            pages = pages[:, None, :]
+        n_sel_groups = pages.size(1)
+        group_size = max(1, self.n_kv_heads // n_sel_groups)
+        for rank, (value, flat_idx) in enumerate(zip(values.tolist(), indices.tolist()), start=1):
+            rep = flat_idx % n_rep
+            flat_idx //= n_rep
+            token = flat_idx % active_tokens
+            flat_idx //= active_tokens
+            kv_h = flat_idx % n_kv_heads
+            b = flat_idx // n_kv_heads
+            page_slot = token // page_size
+            in_page = token % page_size
+            sel_group = min(kv_h // group_size, n_sel_groups - 1)
+            physical_page = int(pages[b, sel_group, page_slot].item())
+            got_val = float(got[b, kv_h, token, rep].float().item())
+            ref_val = float(ref[b, kv_h, token, rep].float().item())
+            print(
+                f"[QK_DEBUG][L{layer_idx}] {name}.top{rank}: "
+                f"abs={value:.6g}, got={got_val:.6g}, ref={ref_val:.6g}, "
+                f"b={b}, kv={kv_h}, rep={rep}, token={token}, "
+                f"page_slot={page_slot}, in_page={in_page}, page={physical_page}"
+            )
+
+    def _same_active_pages(self, layer_idx: int, page_ids: Tensor):
+        prev_page_ids = self.qk_reuse_page_ids[layer_idx]
+        if prev_page_ids is None:
+            return False
+        return (
+            prev_page_ids.shape == page_ids.shape
+            and bool(torch.equal(prev_page_ids, page_ids))
+        )
+
+    def _can_reuse_scores(self, layer_idx: int, page_ids: Tensor):
+        if self.decode_backend != "qk_reuse":
+            return False
+        if self.qk_reuse_last_q[layer_idx] is None:
+            return False
+        if self.qk_reuse_score_cache[layer_idx] is None:
+            return False
+        if self.qk_reuse_warmup_left[layer_idx] > 0:
+            return False
+        return self._same_active_pages(layer_idx, page_ids)
+
+    def _update_qk_reuse_state(
+        self,
+        layer_idx: int,
+        q: Tensor,
+        page_ids: Tensor,
+        reused: bool,
+        score_cache: Tensor,
+    ):
+        self.qk_reuse_last_q[layer_idx] = q.detach().clone()
+        self.qk_reuse_page_ids[layer_idx] = page_ids.detach().clone()
+        self.qk_reuse_score_cache[layer_idx] = score_cache.detach()
+        if self.qk_reuse_warmup_left[layer_idx] > 0:
+            self.qk_reuse_warmup_left[layer_idx] -= 1
+        stats = self.qk_reuse_stats
+        stats["decode_calls"][layer_idx] += 1
+        if reused:
+            stats["reuse_hits"][layer_idx] += 1
+        else:
+            stats["refreshes"][layer_idx] += 1
+
+    def decode_qk_reuse(self, layer_idx: int, q: Tensor, page_ids: Tensor = None):
+        kvc = self.kv_caches[layer_idx]
+        if page_ids is None:
+            page_ids = kvc.c2p
+        debug_this = self._qk_debug_enabled(layer_idx)
+        sm_scale = 1.0 / (self.head_dim ** 0.5)
+        reused = False
+        can_reuse = self._can_reuse_scores(layer_idx, page_ids)
+        ref_current_score_cache = None
+
+        # New decode flow:
+        # cosine -> reuse_mask -> reuse=True skip refresh -> reuse=False selective refresh -> decode
+        if can_reuse:
+            sim = self._compute_qk_reuse_similarity(
+                q, self.qk_reuse_last_q[layer_idx]
+            )
+            if debug_this:
+                ref_sim = kernels.paged_qk_cosine_similarity_torch(
+                    q,
+                    self.qk_reuse_last_q[layer_idx],
+                    self.n_kv_heads,
+                )
+                self._qk_debug_compare_tensor(layer_idx, "cosine", sim, ref_sim)
+            reuse_mask = sim >= self.qk_reuse_threshold
+            reused = bool(torch.all(reuse_mask).item())
+            if reused:
+                current_score_cache = self.qk_reuse_score_cache[layer_idx]
+                if debug_this:
+                    ref_current_score_cache = current_score_cache
+            else:
+                current_score_cache = kernels.paged_qk_score_refresh_selective(
+                    q,
+                    self.qk_reuse_score_cache[layer_idx],
+                    kvc.buffer,
+                    page_ids,
+                    self.kv_decode_indptrs_tab[kvc.budget],
+                    self.kv_last_page_lens,
+                    reuse_mask,
+                    self.layout,
+                    sm_scale=sm_scale,
+                )
+                if debug_this:
+                    ref_current_score_cache = kernels.paged_qk_score_refresh_selective_torch(
+                        q,
+                        self.qk_reuse_score_cache[layer_idx],
+                        kvc.buffer,
+                        page_ids,
+                        self.kv_decode_indptrs_tab[kvc.budget],
+                        self.kv_last_page_lens,
+                        reuse_mask,
+                        self.layout,
+                        sm_scale=sm_scale,
+                    )
+                    self._qk_debug_compare_tensor(
+                        layer_idx,
+                        "score_refresh_selective",
+                        current_score_cache,
+                        ref_current_score_cache,
+                    )
+                    self._qk_debug_report_score_topdiff(
+                        layer_idx,
+                        "score_refresh_selective",
+                        current_score_cache,
+                        ref_current_score_cache,
+                        page_ids,
+                    )
+        else:
+            current_score_cache = kernels.paged_qk_score_refresh(
+                q,
+                kvc.buffer,
+                page_ids,
+                self.kv_decode_indptrs_tab[kvc.budget],
+                self.kv_last_page_lens,
+                self.layout,
+                sm_scale=sm_scale,
+            )
+            if debug_this:
+                ref_current_score_cache = kernels.paged_qk_score_refresh_torch(
+                    q,
+                    kvc.buffer,
+                    page_ids,
+                    self.kv_decode_indptrs_tab[kvc.budget],
+                    self.kv_last_page_lens,
+                    self.layout,
+                    sm_scale=sm_scale,
+                )
+                self._qk_debug_compare_tensor(
+                    layer_idx,
+                    "score_refresh",
+                    current_score_cache,
+                    ref_current_score_cache,
+                )
+                self._qk_debug_report_score_topdiff(
+                    layer_idx,
+                    "score_refresh",
+                    current_score_cache,
+                    ref_current_score_cache,
+                    page_ids,
+                )
+
+        attn_output = kernels.paged_qk_score_cache_decode(
+            current_score_cache,
+            kvc.buffer,
+            page_ids,
+            self.kv_last_page_lens,
+            self.layout,
+            self.group_size,
+        )
+        if debug_this:
+            ref_attn_output = kernels.paged_qk_score_cache_decode_torch(
+                current_score_cache,
+                kvc.buffer,
+                page_ids,
+                self.kv_last_page_lens,
+                self.layout,
+                self.group_size,
+            )
+            self._qk_debug_compare_tensor(
+                layer_idx,
+                "score_cache_decode",
+                attn_output,
+                ref_attn_output,
+            )
+            if os.getenv("FREEKV_QK_DEBUG_COMPARE_SDPA", "0") == "1":
+                ref_attn_from_ref_scores = kernels.paged_qk_score_cache_decode_torch(
+                    ref_current_score_cache,
+                    kvc.buffer,
+                    page_ids,
+                    self.kv_last_page_lens,
+                    self.layout,
+                    self.group_size,
+                )
+                ref_sdpa_output = self.decode_sdpa(layer_idx, q, page_ids)
+                self._qk_debug_compare_tensor(
+                    layer_idx,
+                    "torch_score_cache_vs_sdpa",
+                    ref_attn_from_ref_scores,
+                    ref_sdpa_output,
+                )
+                self._qk_debug_compare_tensor(
+                    layer_idx,
+                    "attn_vs_sdpa",
+                    attn_output,
+                    ref_sdpa_output,
+                )
+        self._update_qk_reuse_state(
+            layer_idx, q, page_ids, reused, current_score_cache
+        )
+        return attn_output
+
+    def _gather_active_kv_for_score_cache(self, layer_idx: int, page_ids: Tensor):
+        kvc = self.kv_caches[layer_idx]
+        if page_ids.dim() == 3:
+            page_ids = page_ids[:, 0, :]
+        assert page_ids.dim() == 2, "score_cache_qk backend expects [bsz, pages] page ids"
+        bsz, n_pages = page_ids.shape
+        flat_ids = page_ids.reshape(-1).to(torch.int64)
+        pages = kvc.buffer.index_select(0, flat_ids).reshape(
+            bsz, n_pages, 2, self.page_size, self.n_kv_heads, self.head_dim
+        )
+        cache_k = pages[:, :, 0].reshape(bsz, n_pages * self.page_size, self.n_kv_heads, self.head_dim)
+        cache_v = pages[:, :, 1].reshape(bsz, n_pages * self.page_size, self.n_kv_heads, self.head_dim)
+        last_page_len = int(self.kv_last_page_lens[0].item())
+        active_len = max(1, (n_pages - 1) * self.page_size + last_page_len)
+        cache_k = cache_k[:, :active_len].contiguous()
+        cache_v = cache_v[:, :active_len].contiguous()
+        return cache_k, cache_v, active_len
+
+    def decode_score_cache_qk(
+        self,
+        layer_idx: int,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        page_ids: Tensor = None,
+    ):
+        if score_cache_unified_forward is None:
+            raise RuntimeError(
+                "decode_backend=score_cache_qk requires score_cache_attn_qk extension. "
+                "Please install score_cache_attn_qk first."
+            )
+        if page_ids is None:
+            page_ids = self.kv_caches[layer_idx].c2p
+        if q.size(1) != 1:
+            return self.decode_sdpa(layer_idx, q, page_ids)
+
+        cache_k, cache_v, active_len = self._gather_active_kv_for_score_cache(layer_idx, page_ids)
+        bsz = q.size(0)
+        n_rep = self.n_qo_heads // self.n_kv_heads
+        prev_page_ids = self.score_cache_prev_page_ids[layer_idx]
+        page_ids_2d = page_ids if page_ids.dim() == 2 else page_ids[:, 0, :]
+        page_changed = (
+            prev_page_ids is None
+            or prev_page_ids.shape != page_ids_2d.shape
+            or not bool(torch.equal(prev_page_ids, page_ids_2d))
+        )
+
+        score_cache = self.score_cache_scores[layer_idx]
+        q_prev = self.score_cache_q_prev[layer_idx]
+        ws_o = self.score_cache_ws_o[layer_idx]
+        need_alloc = (
+            score_cache is None
+            or q_prev is None
+            or ws_o is None
+            or score_cache.size(0) != bsz
+            or score_cache.size(2) != active_len
+        )
+        if need_alloc:
+            q_prev = torch.zeros((bsz, self.n_qo_heads, self.head_dim), dtype=self.dtype, device=self.device)
+            score_cache = torch.zeros((bsz, self.n_kv_heads, active_len, n_rep), dtype=self.dtype, device=self.device)
+            ws_o = torch.empty((bsz, self.n_qo_heads, self.head_dim), dtype=self.dtype, device=self.device)
+
+        xq = q.permute(0, 2, 1, 3).contiguous()
+        xk = k.contiguous()
+        xv = v.contiguous()
+        start_pos = active_len - 1
+        perfect_threshold = 2.0 if (page_changed or need_alloc) else float(self.qk_reuse_threshold)
+        sm_scale = 1.0 / (self.head_dim ** 0.5)
+        attn_output = score_cache_unified_forward(
+            xq,
+            xk,
+            xv,
+            cache_k,
+            cache_v,
+            q_prev,
+            score_cache,
+            ws_o,
+            start_pos,
+            perfect_threshold,
+            sm_scale,
+            None,
+        )
+        self.score_cache_q_prev[layer_idx] = q_prev
+        self.score_cache_scores[layer_idx] = score_cache
+        self.score_cache_ws_o[layer_idx] = ws_o
+        self.score_cache_prev_page_ids[layer_idx] = page_ids_2d.detach().clone()
+        return attn_output
+
+    def decode_active_pages(
+        self,
+        layer_idx: int,
+        q: Tensor,
+        page_ids: Tensor = None,
+        k: Tensor = None,
+        v: Tensor = None,
+    ):
+        if self.decode_backend == "score_cache_qk":
+            if k is None or v is None:
+                raise RuntimeError("score_cache_qk backend requires current-step k and v tensors")
+            return self.decode_score_cache_qk(layer_idx, q, k, v, page_ids)
+        if self.decode_backend == "qk_reuse":
+            return self.decode_qk_reuse(layer_idx, q, page_ids)
+        return self.decode_sdpa(layer_idx, q, page_ids)
 
     def prefill_backup_pages(self, layer_idx: int):
         kvc = self.kv_caches[layer_idx]

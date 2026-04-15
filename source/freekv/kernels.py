@@ -106,6 +106,289 @@ def estimate_scores(
     )
 
 
+def paged_qk_cosine_similarity(
+    q: torch.Tensor,
+    last_q: torch.Tensor,
+    n_kv_heads: int,
+) -> torch.Tensor:
+    if hasattr(_cpp, "paged_qk_cosine_similarity"):
+        return _cpp.paged_qk_cosine_similarity(q, last_q, n_kv_heads)
+    return paged_qk_cosine_similarity_torch(q, last_q, n_kv_heads)
+
+
+def paged_qk_cosine_similarity_torch(
+    q: torch.Tensor,
+    last_q: torch.Tensor,
+    n_kv_heads: int,
+) -> torch.Tensor:
+    bsz, q_len, n_heads, head_dim = q.shape
+    assert n_heads % n_kv_heads == 0
+    n_rep = n_heads // n_kv_heads
+    qg = q.reshape(bsz, q_len, n_kv_heads, n_rep, head_dim)
+    last_qg = last_q.reshape(bsz, q_len, n_kv_heads, n_rep, head_dim)
+    sim = torch.nn.functional.cosine_similarity(qg, last_qg, dim=-1)
+    return sim.mean(dim=(1, 3))
+
+
+def paged_qk_score_refresh(
+    q: torch.Tensor,
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    layout: str = "NHD",
+    sm_scale: Optional[float] = None,
+) -> torch.Tensor:
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(q.size(-1))
+    if hasattr(_cpp, "paged_qk_score_refresh"):
+        return _cpp.paged_qk_score_refresh(
+            q,
+            paged_kv_data,
+            paged_kv_indices,
+            paged_kv_indptr,
+            paged_kv_last_page_len,
+            TensorLayout[layout].value,
+            sm_scale,
+        )
+    return paged_qk_score_refresh_torch(
+        q,
+        paged_kv_data,
+        paged_kv_indices,
+        paged_kv_indptr,
+        paged_kv_last_page_len,
+        layout,
+        sm_scale,
+    )
+
+
+def paged_qk_score_refresh_selective(
+    q: torch.Tensor,
+    score_cache: torch.Tensor,
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    reuse_mask: torch.Tensor,
+    layout: str = "NHD",
+    sm_scale: Optional[float] = None,
+) -> torch.Tensor:
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(q.size(-1))
+    if hasattr(_cpp, "paged_qk_score_refresh_selective"):
+        return _cpp.paged_qk_score_refresh_selective(
+            q,
+            score_cache,
+            paged_kv_data,
+            paged_kv_indices,
+            paged_kv_indptr,
+            paged_kv_last_page_len,
+            reuse_mask,
+            TensorLayout[layout].value,
+            sm_scale,
+        )
+    return paged_qk_score_refresh_selective_torch(
+        q,
+        score_cache,
+        paged_kv_data,
+        paged_kv_indices,
+        paged_kv_indptr,
+        paged_kv_last_page_len,
+        reuse_mask,
+        layout,
+        sm_scale,
+    )
+
+
+def paged_qk_score_refresh_torch(
+    q: torch.Tensor,
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    layout: str = "NHD",
+    sm_scale: Optional[float] = None,
+) -> torch.Tensor:
+    if sm_scale is None:
+        sm_scale = 1.0 / math.sqrt(q.size(-1))
+    bsz, _, n_heads, head_dim = q.shape
+    n_kv_heads = (
+        paged_kv_data.size(3)
+        if layout == "NHD"
+        else paged_kv_data.size(2)
+    )
+    n_rep = n_heads // n_kv_heads
+    page_size = paged_kv_data.size(2) if layout == "NHD" else paged_kv_data.size(3)
+    page_ids = paged_kv_indices
+    if page_ids.dim() == 2:
+        page_ids = page_ids[:, None, :]
+    n_sel_groups = page_ids.size(1)
+    active_pages = page_ids.size(-1)
+    group_size = max(1, n_kv_heads // n_sel_groups)
+    q_grouped = q.reshape(bsz, q.size(1), n_kv_heads, n_rep, head_dim).squeeze(1)
+    scores = torch.empty(
+        (bsz, n_kv_heads, active_pages * page_size, n_rep),
+        dtype=torch.float32,
+        device=q.device,
+    )
+
+    for kv_h in range(n_kv_heads):
+        sel_group = min(kv_h // group_size, n_sel_groups - 1)
+        flat_ids = page_ids[:, sel_group, :].reshape(-1).to(torch.int64)
+        if layout == "NHD":
+            page_keys = paged_kv_data.index_select(0, flat_ids)[:, 0, :, kv_h, :]
+        else:
+            page_keys = paged_kv_data.index_select(0, flat_ids)[:, kv_h, 0, :, :]
+        token_keys = page_keys.reshape(bsz, active_pages * page_size, head_dim)
+        scores[:, kv_h] = torch.einsum(
+            "brd,btd->btr", q_grouped[:, kv_h], token_keys
+        )
+    return scores.mul(sm_scale).contiguous()
+
+
+def paged_qk_score_refresh_selective_torch(
+    q: torch.Tensor,
+    score_cache: torch.Tensor,
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_indptr: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    reuse_mask: torch.Tensor,
+    layout: str = "NHD",
+    sm_scale: Optional[float] = None,
+) -> torch.Tensor:
+    refreshed_score_cache = paged_qk_score_refresh_torch(
+        q,
+        paged_kv_data,
+        paged_kv_indices,
+        paged_kv_indptr,
+        paged_kv_last_page_len,
+        layout,
+        sm_scale,
+    )
+    mask = reuse_mask[:, :, None, None].to(torch.bool)
+    return torch.where(mask, score_cache, refreshed_score_cache).contiguous()
+
+
+def paged_qk_score_reuse(
+    q: torch.Tensor,
+    score_cache: torch.Tensor,
+    refreshed_score_cache: torch.Tensor,
+    reuse_mask: torch.Tensor,
+) -> torch.Tensor:
+    if hasattr(_cpp, "paged_qk_score_reuse"):
+        return _cpp.paged_qk_score_reuse(q, score_cache, refreshed_score_cache, reuse_mask)
+    return paged_qk_score_reuse_torch(q, score_cache, refreshed_score_cache, reuse_mask)
+
+
+def paged_qk_score_reuse_torch(
+    q: torch.Tensor,
+    score_cache: torch.Tensor,
+    refreshed_score_cache: torch.Tensor,
+    reuse_mask: torch.Tensor,
+) -> torch.Tensor:
+    mask = reuse_mask[:, :, None, None].to(torch.bool)
+    return torch.where(mask, score_cache, refreshed_score_cache).contiguous()
+
+
+def _gather_paged_values_by_kv_head(
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    kv_h: int,
+    group_size: int,
+    layout: str,
+) -> torch.Tensor:
+    return _gather_paged_values_by_kv_head_torch(
+        paged_kv_data,
+        paged_kv_indices,
+        kv_h,
+        group_size,
+        layout,
+    )
+
+
+def _gather_paged_values_by_kv_head_torch(
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    kv_h: int,
+    group_size: int,
+    layout: str,
+) -> torch.Tensor:
+    page_ids = paged_kv_indices
+    if page_ids.dim() == 2:
+        page_ids = page_ids[:, None, :]
+    bsz = page_ids.size(0)
+    n_sel_groups = page_ids.size(1)
+    active_pages = page_ids.size(-1)
+    page_size = paged_kv_data.size(2) if layout == "NHD" else paged_kv_data.size(3)
+    head_dim = paged_kv_data.size(-1)
+    sel_group = min(kv_h // group_size, n_sel_groups - 1)
+    flat_ids = page_ids[:, sel_group, :].reshape(-1).to(torch.int64)
+    if layout == "NHD":
+        page_vals = paged_kv_data.index_select(0, flat_ids)[:, 1, :, kv_h, :]
+    else:
+        page_vals = paged_kv_data.index_select(0, flat_ids)[:, kv_h, 1, :, :]
+    return page_vals.reshape(bsz, active_pages * page_size, head_dim)
+
+
+def paged_qk_score_cache_decode(
+    score_cache: torch.Tensor,
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    layout: str = "NHD",
+    group_size: int = 1,
+) -> torch.Tensor:
+    if hasattr(_cpp, "paged_qk_score_cache_decode"):
+        return _cpp.paged_qk_score_cache_decode(
+            score_cache,
+            paged_kv_data,
+            paged_kv_indices,
+            paged_kv_last_page_len,
+            TensorLayout[layout].value,
+            group_size,
+        )
+    return paged_qk_score_cache_decode_torch(
+        score_cache,
+        paged_kv_data,
+        paged_kv_indices,
+        paged_kv_last_page_len,
+        layout,
+        group_size,
+    )
+
+
+def paged_qk_score_cache_decode_torch(
+    score_cache: torch.Tensor,
+    paged_kv_data: torch.Tensor,
+    paged_kv_indices: torch.Tensor,
+    paged_kv_last_page_len: torch.Tensor,
+    layout: str = "NHD",
+    group_size: int = 1,
+) -> torch.Tensor:
+    bsz, n_kv_heads, active_tokens, n_rep = score_cache.shape
+    head_dim = paged_kv_data.size(-1)
+    page_size = paged_kv_data.size(2) if layout == "NHD" else paged_kv_data.size(3)
+    active_pages = active_tokens // page_size
+    valid_lens = torch.full((bsz, active_pages), page_size, dtype=torch.int64, device=score_cache.device)
+    valid_lens[:, -1] = paged_kv_last_page_len.to(torch.int64)
+    token_pos = torch.arange(active_tokens, device=score_cache.device).reshape(1, -1)
+    page_pos = token_pos // page_size
+    in_page_pos = token_pos % page_size
+    valid_mask = in_page_pos < valid_lens.gather(1, page_pos.expand(bsz, -1))
+
+    outputs = []
+    for kv_h in range(n_kv_heads):
+        values = _gather_paged_values_by_kv_head_torch(
+            paged_kv_data, paged_kv_indices, kv_h, group_size, layout
+        )
+        head_scores = score_cache[:, kv_h].float()
+        head_scores = head_scores.masked_fill(~valid_mask[:, :, None], float("-inf"))
+        attn = torch.softmax(head_scores, dim=1).to(values.dtype)
+        outputs.append(torch.einsum("btr,btd->brd", attn, values))
+    return torch.stack(outputs, dim=1).reshape(bsz, 1, n_kv_heads * n_rep, head_dim)
+
+
 def select_topk(
     scores: torch.Tensor,  # [bsz, n_kv_pages - 1]
     out_data: torch.Tensor,  # [bsz, topk]

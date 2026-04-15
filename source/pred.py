@@ -108,6 +108,12 @@ def parse_args(args=None):
     parser.add_argument("--recall_impl", type=str, default="cuda_cpy",
                         choices=["arkvale", "torch_cpy", "cuda_cpy"], help="Recall implementation")
     parser.add_argument("--corr", type=float, default=None, help="Correction threshold (cosine similarity); None to disable")
+    parser.add_argument("--decode_backend", type=str, default="sdpa",
+                        choices=["sdpa", "qk_reuse", "score_cache_qk"], help="Decode backend for active pages")
+    parser.add_argument("--qk_reuse_threshold", type=float, default=0.995,
+                        help="Cosine similarity threshold for active-page qk reuse")
+    parser.add_argument("--qk_reuse_warmup", type=int, default=1,
+                        help="Number of decode steps to skip before enabling qk-reuse checks")
     parser.add_argument("--warmup", type=int, default=2, help="Number of warmup generation rounds before timing")
 
     return parser.parse_args(args)
@@ -156,6 +162,9 @@ def load_model_and_tokenizer(path):
             n_recall_stream=args.n_recall_stream,
             recall_impl=args.recall_impl,
             corr=args.corr,
+            decode_backend=args.decode_backend,
+            qk_reuse_threshold=args.qk_reuse_threshold,
+            qk_reuse_warmup=args.qk_reuse_warmup,
         )
     else:
         assert not args.spec_ret
@@ -240,6 +249,11 @@ def get_pred(
         print(f"  Total time       : {sum(model.tbt_stat_ms)/1000:.2f}s")
         print(f"  Decode time      : {sum(decode_ms)/1000:.2f}s")
         print(f"  Avg TBT (decode) : {avg_tbt:.2f} ms")
+        if infer_state is not None and hasattr(infer_state, "get_qk_reuse_stats"):
+            qk_stats = infer_state.get_qk_reuse_stats()
+            print(f"  QK decode calls  : {qk_stats['decode_calls']}")
+            print(f"  QK reuse hits    : {qk_stats['reuse_hits']}")
+            print(f"  QK refreshes     : {qk_stats['refreshes']}")
         print(f"{GREEN}{SEP}{RESET}\n")
         for b in range(len(output)):
             pred = tokenizer.decode(output[b], skip_special_tokens=True)
