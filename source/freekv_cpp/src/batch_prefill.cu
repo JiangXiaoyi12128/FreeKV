@@ -1,3 +1,5 @@
+#include <cstdint>
+
 #include <flashinfer/attention/prefill.cuh>
 
 #include "flashinfer_ops.h"

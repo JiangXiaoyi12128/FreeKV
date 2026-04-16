@@ -1,0 +1,22 @@
+CUDA_VISIBLE_DEVICES=4 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 source/pred.py \
+  --model qwen-2.5-chat-7b \
+  --dataset gov_report \
+  --data_idx 0 \
+  --max_length 4096 \
+  --max_gen 32 \
+  --warmup 0 \
+  --recall_impl cuda_cpy \
+  --spec_ret \
+  --corr 0.8 \
+  --decode_backend qk_reuse \
+  --qk_reuse_threshold 0.95 \
+  --qk_reuse_warmup 1
+
+
+
+编译：
+cd ~/Q/top-k/FreeKV/source
+rm -rf build
+MAX_JOBS=4 python3 -m pip install -e . --no-build-isolation -v
+运行：
+CUDA_VISIBLE_DEVICES=5 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 source/pred.py --model qwen-2.5-chat-7b --dataset gov_report --data_idx 0 --max_length 4096 --max_gen 16 --warmup 0 --recall_impl cuda_cpy --spec_ret --corr 0.8 --decode_backend qk_reuse --qk_reuse_threshold 0.95 --qk_reuse_warmup 1

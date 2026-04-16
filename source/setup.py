@@ -23,15 +23,24 @@ class CMakeBuild(build_ext):
             f"-DCMAKE_PREFIX_PATH={torch.utils.cmake_prefix_path}",
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={extdir}",
             "-DBUILD_SHARED_LIBS=ON",
+            "-DCMAKE_VERBOSE_MAKEFILE=ON",
+            f"-DFREEKV_USE_RAFT_CMAKE={os.environ.get('FREEKV_USE_RAFT_CMAKE', 'OFF')}",
             "-GNinja",
         ]
+        if os.environ.get("CMAKE_CUDA_ARCHITECTURES"):
+            cmake_args.append(
+                f"-DCMAKE_CUDA_ARCHITECTURES={os.environ['CMAKE_CUDA_ARCHITECTURES']}"
+            )
 
         build_temp = os.path.join(self.build_temp, ext.name)
         os.makedirs(build_temp, exist_ok=True)
 
         subprocess.check_call(["cmake", ext.sourcedir] + cmake_args, cwd=build_temp)
+        build_args = ["cmake", "--build", ".", "--target", ext.name]
+        if os.environ.get("MAX_JOBS"):
+            build_args.extend(["--parallel", os.environ["MAX_JOBS"]])
         subprocess.check_call(
-            ["cmake", "--build", ".", "--target", ext.name], cwd=build_temp
+            build_args, cwd=build_temp
         )
 
 

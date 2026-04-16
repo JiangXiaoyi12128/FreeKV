@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+
 #include "flashinfer/pos_enc.cuh"
 #include <flashinfer/attention/decode.cuh>
 

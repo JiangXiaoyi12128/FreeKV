@@ -1,4 +1,6 @@
 {
+	"qwen-2.5-chat-0.5b": 120000,
+	"qwen-2.5-chat-1.5b": 120000,
 	"qwen-2.5-chat-7b": 120000,
 	"llama-3.1-chat-8b": 120000,
 	"ds-r1-qwen-7b": 120000,
